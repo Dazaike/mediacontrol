@@ -31,7 +31,7 @@ live queue, volume, and Bluetooth-audio status synced over the Wearable Data Lay
 ./gradlew :app:assembleRelease :phone:assembleRelease :core:assembleDebug test
 ```
 
-Install on a paired Wear OS watch + phone over `adb` (v1.0.7). Use the release builds on
+Install on a paired Wear OS watch + phone over `adb` (v1.0.8). Use the release builds on
 the watch: debug builds run uncompiled and lag badly there.
 
 ```sh

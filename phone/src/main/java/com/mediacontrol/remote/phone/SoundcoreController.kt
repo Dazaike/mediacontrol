@@ -149,16 +149,22 @@ class SoundcoreController(
     @SuppressLint("MissingPermission")
     private fun connect(device: BluetoothDevice, vendorUuid: UUID?): BluetoothSocket? {
         if (vendorUuid != null) {
-            try {
-                return device.createRfcommSocketToServiceRecord(vendorUuid).also { it.connect() }
-            } catch (e: Exception) {
-                Log.w(TAG, "Vendor UUID connect failed (${e.message}); falling back to SPP")
-            }
+            tryConnect(device, vendorUuid, "Vendor UUID")?.let { return it }
         }
+        return tryConnect(device, SPP_UUID, "SPP")
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun tryConnect(device: BluetoothDevice, uuid: UUID, label: String): BluetoothSocket? {
+        var socket: BluetoothSocket? = null
         return try {
-            device.createRfcommSocketToServiceRecord(SPP_UUID).also { it.connect() }
+            socket = device.createRfcommSocketToServiceRecord(uuid)
+            socket.connect()
+            socket
         } catch (e: Exception) {
-            Log.e(TAG, "SPP connect failed: ${e.message}")
+            Log.w(TAG, "$label connect failed: ${e.message}")
+            // A socket that failed to connect still holds a file descriptor.
+            runCatching { socket?.close() }
             null
         }
     }

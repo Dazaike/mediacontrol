@@ -19,7 +19,9 @@ import com.mediacontrol.remote.lyrics.LyricsCodec
 import com.mediacontrol.remote.lyrics.LyricsProvider
 import com.mediacontrol.remote.lyrics.lyricsTrackKey
 import com.mediacontrol.remote.relay.decodeLyricsSync
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import com.mediacontrol.remote.relay.RelayCommand
 import com.mediacontrol.remote.relay.RelayProtocol
@@ -100,9 +102,21 @@ class PhoneRelaySource(private val appContext: Context) :
     @Volatile private var iconAssets: Map<String, Asset> = emptyMap()
     private val iconCache = ConcurrentHashMap<String, ByteArray>()
     @Volatile private var cachedNodeId: String? = null
+    /** Content digest of the artwork asset wanted by the newest state. */
+    @Volatile private var artDigest: String? = null
+    // One consumer keeps commands in the order they were issued: separate coroutines could
+    // reorder a bezel spin's volume values, or an unsubscribe and the following subscribe.
+    private val outbox = Channel<RelayCommand>(Channel.UNLIMITED)
+    private val ready = CompletableDeferred<Unit>()
+
+    /** Suspends until the stored phone state has been read; a cold process knows nothing before that. */
+    suspend fun awaitReady() = ready.await()
 
     init {
         Log.i(TAG, "Initializing PhoneRelaySource")
+        scope.launch {
+            for (cmd in outbox) deliver(cmd)
+        }
         // Registering the listener is a GMS binder call; done inline it lands on the
         // main thread during Application.onCreate and delays the first frame. The
         // prefetch runs after registration, so no update can slip through the gap.
@@ -122,6 +136,7 @@ class PhoneRelaySource(private val appContext: Context) :
                 prefetch(RelayProtocol.PATH_MEDIA_APPS) { processApps(it) }
                 prefetch(RelayProtocol.PATH_APP_ICONS) { processIcons(it) }
                 prefetch(RelayProtocol.PATH_MEDIA_ACTIONS) { map -> scope.launch { processActions(map) } }
+                ready.complete(Unit)
             }
         }
     }
@@ -141,6 +156,8 @@ class PhoneRelaySource(private val appContext: Context) :
                             if (removed) {
                                 lastSession = null
                                 _relaySession.value = null
+                                artDigest = null
+                                _artworkBytes.value = null
                             } else {
                                 processDataMap(DataMapItem.fromDataItem(event.dataItem).dataMap)
                             }
@@ -308,10 +325,16 @@ class PhoneRelaySource(private val appContext: Context) :
     }
 
     private fun processDataMap(map: DataMap) {
+        // Before the session, so observers see "Bluetooth dropped" while it still reads as
+        // playing, not after the pause that came with it.
+        val btName = map.getString(RelayProtocol.KEY_BT_DEVICE)?.takeIf { it.isNotEmpty() }
+        val btConnected = map.getBoolean(RelayProtocol.KEY_BT_CONNECTED, false)
+        val bt = BtAudioState(btName, btConnected, if (btConnected) "A2DP" else null)
+        if (bt != _btAudioState.value) _btAudioState.value = bt
+
         val session = mapToSession(map)
         val now = SystemClock.elapsedRealtime()
-        val prev = lastSession
-        if (shouldPublishSession(prev, session, now - lastSessionAt)) {
+        if (shouldPublishSession(lastSession, session, now - lastSessionAt)) {
             lastSession = session
             lastSessionAt = now
             _relaySession.value = session
@@ -352,11 +375,6 @@ class PhoneRelaySource(private val appContext: Context) :
             if (next != _liveSessions.value) _liveSessions.value = next
         }
 
-        val btName = map.getString(RelayProtocol.KEY_BT_DEVICE)?.takeIf { it.isNotEmpty() }
-        val btConnected = map.getBoolean(RelayProtocol.KEY_BT_CONNECTED, false)
-        val bt = BtAudioState(btName, btConnected, if (btConnected) "A2DP" else null)
-        if (bt != _btAudioState.value) _btAudioState.value = bt
-
         val scMode = map.getString(RelayProtocol.KEY_SOUNDCORE_MODE).orEmpty()
         val scStatus = SoundcoreStatus(
             mode = runCatching { SoundcoreMode.valueOf(scMode) }.getOrNull(),
@@ -364,63 +382,71 @@ class PhoneRelaySource(private val appContext: Context) :
         )
         if (scStatus != _soundcore.value) _soundcore.value = scStatus
 
-        val artAsset = map.getAsset(RelayProtocol.KEY_ART_ASSET)
-        if (artAsset == null) {
-            if (_artworkBytes.value != null) _artworkBytes.value = null
+        processArtwork(map.getAsset(RelayProtocol.KEY_ART_ASSET))
+    }
+
+    /**
+     * Keyed on the asset's digest rather than the track: players often publish a new title
+     * with the previous cover first and the right cover a moment later.
+     */
+    private fun processArtwork(asset: Asset?) {
+        if (asset == null) {
+            artDigest = null
+            _artworkBytes.value = null
             return
         }
-        val sameTrack = prev != null && session != null &&
-            prev.packageName == session.packageName &&
-            prev.title == session.title &&
-            prev.artist == session.artist
-        if (sameTrack && _artworkBytes.value != null) return
+        val digest = asset.digest
+        if (digest != null && digest == artDigest) return
+        artDigest = digest
         scope.launch {
             try {
-                val fd = Wearable.getDataClient(appContext).getFdForAsset(artAsset).await()
+                val fd = Wearable.getDataClient(appContext).getFdForAsset(asset).await()
                 val bytes = fd.inputStream.use { it.readBytes() }
-                val current = _artworkBytes.value
-                if (current == null || !current.contentEquals(bytes)) {
-                    _artworkBytes.value = bytes
-                }
+                // A newer cover may have been requested while this one was loading.
+                if (artDigest != digest) return@launch
+                if (_artworkBytes.value?.contentEquals(bytes) != true) _artworkBytes.value = bytes
             } catch (e: Exception) {
+                if (artDigest == digest) artDigest = null
                 Log.e(TAG, "Failed to load artwork asset: ${e.message}")
             }
         }
     }
 
     fun sendCommand(cmd: RelayCommand) {
-        scope.launch {
-            val payload = cmd.encode()
-            var id = cachedNodeId
-            if (id == null) {
-                id = try {
-                    Wearable.getNodeClient(appContext).connectedNodes.await().firstOrNull()?.id
-                } catch (e: Exception) {
-                    null
-                }
-                cachedNodeId = id
-            }
-            if (id == null) return@launch
-            try {
-                Wearable.getMessageClient(appContext)
-                    .sendMessage(id, RelayProtocol.PATH_MEDIA_CMD, payload)
-                    .await()
+        outbox.trySend(cmd)
+    }
+
+    private suspend fun deliver(cmd: RelayCommand) {
+        val payload = cmd.encode()
+        var id = cachedNodeId
+        if (id == null) {
+            id = try {
+                Wearable.getNodeClient(appContext).connectedNodes.await().firstOrNull()?.id
             } catch (e: Exception) {
-                cachedNodeId = null
-                val retry = try {
-                    Wearable.getNodeClient(appContext).connectedNodes.await().firstOrNull()?.id
-                } catch (e2: Exception) {
-                    null
-                }
-                if (retry != null) {
-                    cachedNodeId = retry
-                    try {
-                        Wearable.getMessageClient(appContext)
-                            .sendMessage(retry, RelayProtocol.PATH_MEDIA_CMD, payload)
-                            .await()
-                    } catch (e3: Exception) {
-                        Log.e(TAG, "Failed to send command: ${e3.message}")
-                    }
+                null
+            }
+            cachedNodeId = id
+        }
+        if (id == null) return
+        try {
+            Wearable.getMessageClient(appContext)
+                .sendMessage(id, RelayProtocol.PATH_MEDIA_CMD, payload)
+                .await()
+        } catch (e: Exception) {
+            cachedNodeId = null
+            val retry = try {
+                Wearable.getNodeClient(appContext).connectedNodes.await().firstOrNull()?.id
+            } catch (e2: Exception) {
+                null
+            }
+            if (retry != null) {
+                cachedNodeId = retry
+                try {
+                    Wearable.getMessageClient(appContext)
+                        .sendMessage(retry, RelayProtocol.PATH_MEDIA_CMD, payload)
+                        .await()
+                } catch (e3: Exception) {
+                    Log.e(TAG, "Failed to send command: ${e3.message}")
                 }
             }
         }
@@ -429,15 +455,19 @@ class PhoneRelaySource(private val appContext: Context) :
     private fun mapToSession(map: DataMap): ControlledSession? {
         if (!map.getBoolean(RelayProtocol.KEY_HAS_SESSION, false)) return null
         val pkg = map.getString(RelayProtocol.KEY_PKG)?.takeIf { it.isNotEmpty() } ?: return null
+        val label = map.getStringArrayList(RelayProtocol.KEY_LIVE_PKGS)?.indexOf(pkg)
+            ?.let { map.getStringArrayList(RelayProtocol.KEY_LIVE_LABELS)?.getOrNull(it) }
         return ControlledSession(
             packageName = pkg,
-            appLabel = pkg,
+            appLabel = label ?: pkg,
             title = map.getString(RelayProtocol.KEY_TITLE)?.takeIf { it.isNotEmpty() },
             artist = map.getString(RelayProtocol.KEY_ARTIST)?.takeIf { it.isNotEmpty() },
             artworkUri = null,
             isPlaying = map.getBoolean(RelayProtocol.KEY_PLAYING, false),
             positionMs = map.getLong(RelayProtocol.KEY_POS, 0L),
             durationMs = map.getLong(RelayProtocol.KEY_DUR, 0L),
+            positionAtMs = SystemClock.elapsedRealtime(),
         )
     }
 }
+

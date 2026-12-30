@@ -3,6 +3,29 @@
 All notable changes to this project are documented in this file.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v1.0.8] - 2026-12-30
+
+### Fixed
+- Progress bar jumped backwards after a volume change, on returning to Now Playing, or on
+  pause, and could freeze permanently after a very short seek.
+- Album art could stay on the previous track's cover.
+- Volume changed on the phone never reached the watch, so the next bezel click jumped the
+  phone back to the old level. The Volume screen also stopped following the phone after a tap.
+- Queue changes were not sent to the watch until something else changed.
+- Picking a paused player while another was playing switched straight back.
+- Switching players could pair one app's controls with another, or flash "Nothing playing".
+- Watch commands could arrive out of order.
+- The Tile never rendered; Tile and complication could show "nothing playing" or stale state.
+- Possible watch crash when the media bridge was started from the background (Android 12+).
+- The system media controls froze after the app was swiped away, and ignored seeks.
+- Auto-start could restart music while the watch app was in the background.
+- The bezel did nothing on the More actions page.
+- The "Bluetooth disconnected" banner rarely appeared.
+- "Stay open" could overrun its time limit while the watch slept.
+- The phone stopped relaying after its app restarted until the watch app was recreated.
+- A lyrics lookup that failed offline was remembered as "No lyrics".
+- A failed earbud connection leaked its Bluetooth socket.
+
 ## [v1.0.7] - 2026-10-08
 
 No commits landed after `v1.0.6`; the changes below are the working tree released as

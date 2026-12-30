@@ -39,8 +39,14 @@ private const val SYNC_RETRY_MS = 10_000L
 private const val CACHE_MAX = 20
 private const val MAX_RTT_MS = 10_000L
 
-/** Plain `HttpURLConnection` GET; null on any non-200, IO error or timeout. */
-private object UrlHttpGet : HttpGet {
+/**
+ * Plain `HttpURLConnection` GET; null on any non-200, IO error or timeout. [failed] records
+ * that some request could not be answered (network, throttling, server error), as opposed
+ * to a provider saying it has nothing.
+ */
+private class UrlHttpGet : HttpGet {
+    @Volatile var failed = false
+
     override suspend fun get(url: String, headers: Map<String, String>): String? = withContext(Dispatchers.IO) {
         var conn: HttpURLConnection? = null
         try {
@@ -51,11 +57,16 @@ private object UrlHttpGet : HttpGet {
             conn.setRequestProperty("User-Agent", "MediaControl-Watch/1.0")
             conn.setRequestProperty("Accept-Encoding", "gzip")
             headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
-            if (conn.responseCode != 200) return@withContext null
+            val code = conn.responseCode
+            if (code != 200) {
+                if (code == 429 || code >= 500) failed = true
+                return@withContext null
+            }
             val raw = conn.inputStream
             val stream = if (conn.contentEncoding.equals("gzip", ignoreCase = true)) GZIPInputStream(raw) else raw
             stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } catch (e: Exception) {
+            failed = true
             Log.d(TAG, "GET failed $url: ${e.javaClass.simpleName} ${e.message}")
             null
         } finally {
@@ -73,7 +84,7 @@ class LyricsService(
     private val repo: MediaRemoteRepository,
     private val scope: CoroutineScope,
 ) {
-    /** Results (including misses) per track+provider so re-opening a page does not re-scrape. */
+    /** Results per track+provider, including genuine misses, so re-opening a page does not re-scrape. */
     private val cache = object : LinkedHashMap<String, Lyrics?>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Lyrics?>?) = size > CACHE_MAX
     }
@@ -99,7 +110,10 @@ class LyricsService(
         val s = repo.activeSession.value
         val title = s?.title?.takeIf { it.isNotBlank() }
         if (s == null || title == null) {
-            fetchJob = scope.launch(Dispatchers.IO) { publish("", provider, null) }
+            // Same key the watch derives (it shows the app name for an untitled track), so it
+            // accepts the "no lyrics" answer instead of loading until its timeout.
+            val key = s?.let { lyricsTrackKey(it.title ?: it.appLabel, it.artist, it.durationMs) }.orEmpty()
+            fetchJob = scope.launch(Dispatchers.IO) { publish(key, provider, null) }
             return
         }
         val trackKey = lyricsTrackKey(s.title, s.artist, s.durationMs)
@@ -108,7 +122,11 @@ class LyricsService(
             val cacheKey = "$trackKey#${provider.name}"
             val hit = synchronized(cache) { if (cache.containsKey(cacheKey)) cache[cacheKey] to true else null to false }
             val result = if (hit.second) hit.first else {
-                resolveLyrics(provider, query, UrlHttpGet).also { synchronized(cache) { cache[cacheKey] = it } }
+                val http = UrlHttpGet()
+                resolveLyrics(provider, query, http).also {
+                    // A miss caused by a dead connection must be retried next time.
+                    if (it != null || !http.failed) synchronized(cache) { cache[cacheKey] = it }
+                }
             }
             Log.i(TAG, "lyrics for '$trackKey' via $provider -> ${result?.provider} ${result?.sync} lines=${result?.lines?.size}")
             publish(trackKey, provider, result)

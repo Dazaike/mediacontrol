@@ -12,7 +12,6 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
-import android.os.SystemClock
 import com.mediacontrol.remote.MainActivity
 import com.mediacontrol.remote.MediaRemoteApp
 import kotlinx.coroutines.CoroutineScope
@@ -37,9 +36,13 @@ class UmoBridgeSessionService : Service() {
     private var lastPlaying: Boolean? = null
     private var lastArt: ByteArray? = null
     private var lastBitmap: android.graphics.Bitmap? = null
+    private var lastSession: ControlledSession? = null
+    private var lastDuration = 0L
+    private var lastPositionAt = 0L
 
     override fun onCreate() {
         super.onCreate()
+        source().bridgeRunning = true
         ensureChannel()
         val media = MediaSession(this, SESSION_TAG).apply {
             setCallback(object : MediaSession.Callback() {
@@ -78,7 +81,13 @@ class UmoBridgeSessionService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Every startForegroundService() must be answered with startForeground(), including
+        // one that lands on a service which just dropped out of the foreground.
+        session?.let { startForeground(NOTIF_ID, buildNotification(it, lastSession, lastBitmap)) }
+        // Not sticky: a system restart has no phone session to mirror yet.
+        return START_NOT_STICKY
+    }
 
     override fun onDestroy() {
         collectJob?.cancel()
@@ -87,6 +96,8 @@ class UmoBridgeSessionService : Service() {
         session?.isActive = false
         session?.release()
         session = null
+        source().bridgeRunning = false
+        source().unsubscribeIfIdle()
         super.onDestroy()
     }
 
@@ -106,6 +117,13 @@ class UmoBridgeSessionService : Service() {
                         .build(),
                 )
                 stopForegroundCompat()
+                // Forget what was published, so the same track coming back is set again.
+                lastSession = null
+                lastTitle = null
+                lastArtist = null
+                lastPlaying = null
+                lastArt = null
+                lastBitmap = null
             }
             stopSelf()
             return
@@ -115,14 +133,18 @@ class UmoBridgeSessionService : Service() {
         val artist = sess.artist
         val playing = sess.isPlaying
         val artSame = art === lastArt || (art != null && lastArt != null && art.contentEquals(lastArt))
-        val metaSame = title == lastTitle && artist == lastArtist && artSame
+        val metaSame = title == lastTitle && artist == lastArtist && sess.durationMs == lastDuration && artSame
         val playingSame = playing == lastPlaying
-        if (metaSame && playingSame) return
+        // A new timestamp alone means the phone reported a seek or a corrected position.
+        if (metaSame && playingSame && sess.positionAtMs == lastPositionAt) return
 
         val bitmap = if (artSame) lastBitmap else art?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+        lastSession = sess
         lastTitle = title
         lastArtist = artist
         lastPlaying = playing
+        lastDuration = sess.durationMs
+        lastPositionAt = sess.positionAtMs
         lastArt = art
         lastBitmap = bitmap
 
@@ -148,7 +170,7 @@ class UmoBridgeSessionService : Service() {
             media.setPlaybackState(
                 PlaybackState.Builder()
                     .setActions(ACTIONS)
-                    .setState(state, sess.positionMs, if (sess.isPlaying) 1f else 0f, SystemClock.elapsedRealtime())
+                    .setState(state, sess.positionMs, if (sess.isPlaying) 1f else 0f, sess.positionAtMs)
                     .build(),
             )
             if (!metaSame || !playingSame) {

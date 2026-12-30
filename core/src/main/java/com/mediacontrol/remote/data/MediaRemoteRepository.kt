@@ -20,6 +20,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.core.content.ContextCompat
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -56,7 +57,30 @@ data class SessionCandidate(
     val appLabel: String,
     val isPlaying: Boolean,
     val updateTimeMs: Long,
+    /** Paused or stopped, as opposed to playing or momentarily buffering. */
+    val isIdle: Boolean = !isPlaying,
 )
+
+/** A player the user picked: it stays in control while apps that were already playing carry on. */
+internal data class SelectionPin(
+    val packageName: String,
+    /** Apps that were playing when the pick was made; they do not take control back. */
+    val ignored: Set<String>,
+    val seen: Boolean = false,
+)
+
+/** Next pin state; null once another app starts playing or the picked app's session goes away. */
+internal fun updatePin(pin: SelectionPin, candidates: List<SessionCandidate>): SelectionPin? {
+    val present = candidates.any { it.packageName == pin.packageName }
+    if (!present && pin.seen) return null
+    val takenOver = candidates.any {
+        it.isPlaying && it.packageName != pin.packageName && it.packageName !in pin.ignored
+    }
+    if (takenOver) return null
+    // Buffering or skipping is not a stop, so a track change does not count as a new start.
+    val notIdle = candidates.filterNot { it.isIdle }.mapTo(HashSet()) { it.packageName }
+    return pin.copy(ignored = pin.ignored.intersect(notIdle), seen = pin.seen || present)
+}
 
 /**
  * Load-bearing ranking: (1) playing first, (2) newest position-update time,
@@ -137,13 +161,17 @@ class MediaRemoteRepository(private val appContext: Context) {
         }
 
         override fun onQueueChanged(queue: MutableList<MediaSession.QueueItem>?) {
-            refreshSessions()
+            _queueRevision.value++
         }
 
         override fun onQueueTitleChanged(title: CharSequence?) {
-            refreshSessions()
+            _queueRevision.value++
         }
     }
+
+    // The queue changes without the session snapshot changing, so it needs its own signal.
+    private val _queueRevision = MutableStateFlow(0)
+    val queueRevision: StateFlow<Int> = _queueRevision.asStateFlow()
 
     val queue: List<QueueTrack>
         get() = try {
@@ -174,6 +202,10 @@ class MediaRemoteRepository(private val appContext: Context) {
     private var cachedLastPackage: String? = null
 
     private val refreshMutex = Mutex()
+    // Serialises attach/refresh: interleaved attaches could leave the Media3 controller of
+    // one player paired with the framework controller of another.
+    private val attachMutex = Mutex()
+    private var pin: SelectionPin? = null
     @Volatile private var refreshQueued = false
     private var lastPublished: ControlledSession? = null
     private var lastPublishAt = 0L
@@ -237,16 +269,28 @@ class MediaRemoteRepository(private val appContext: Context) {
      * starts. Contrast [playPackage], which deliberately forces playback.
      */
     suspend fun openPackage(packageName: String): Boolean {
+        val playing = activeFrameworkControllers().map { it.toCandidate() }
+            .filter { it.isPlaying && it.packageName != packageName }
+            .mapTo(HashSet()) { it.packageName }
+        pin = SelectionPin(packageName, playing)
         attach(packageName)
         if (activeFrameworkControllers().any { it.packageName == packageName }) return true
         launchApp(packageName)
-        if (!awaitSession(packageName, 8_000)) return false
+        if (!awaitSession(packageName, 8_000)) {
+            if (pin?.packageName == packageName) pin = null
+            return false
+        }
         attach(packageName)
         return true
     }
 
     /** Resumes whatever package was last selected; no-op when nothing was ever selected. */
-    suspend fun resumeLast(): Boolean = readLastPackage()?.let { playPackage(it) } ?: false
+    suspend fun resumeLast(): Boolean {
+        // A command can wake the process before the init read of the preference finishes.
+        val last = cachedLastPackage ?: readStoredPackage() ?: return false
+        pin = null
+        return playPackage(last)
+    }
 
     private suspend fun awaitSession(packageName: String, timeoutMs: Long): Boolean =
         withTimeoutOrNull(timeoutMs) {
@@ -343,7 +387,7 @@ class MediaRemoteRepository(private val appContext: Context) {
             }
         }
 
-    private suspend fun refreshInternal() {
+    private suspend fun refreshInternal() = attachMutex.withLock {
         val live = activeFrameworkControllers().filter {
             try {
                 it.playbackState != null
@@ -351,26 +395,32 @@ class MediaRemoteRepository(private val appContext: Context) {
                 false
             }
         }
+        val candidates = live.map { it.toCandidate() }
+        pin = pin?.let { updatePin(it, candidates) }
         if (live.isEmpty()) {
             detach()
-            return
+            return@withLock
         }
-        val candidates = live.map { it.toCandidate() }
         _liveSessions.value = candidates
         // Non-null whenever sessions exist; pickTop only yields null for an empty list.
-        val top = pickTopSession(candidates, cachedLastPackage) ?: return
+        val top = candidates.firstOrNull { it.packageName == pin?.packageName }
+            ?: pickTopSession(candidates, cachedLastPackage)
+            ?: return@withLock
         if (top.packageName == attachedPackage && framework != null) {
             publishSnapshot()
         } else {
-            attach(top.packageName, live)
+            attachLocked(top.packageName, live)
         }
     }
 
-    private suspend fun attach(packageName: String, known: List<FrameworkController>? = null) {
-        detach()
+    private suspend fun attach(packageName: String) = attachMutex.withLock {
+        attachLocked(packageName, activeFrameworkControllers())
+    }
+
+    private suspend fun attachLocked(packageName: String, live: List<FrameworkController>) {
+        releaseControllers()
         attachedPackage = packageName
         saveLastPackage(packageName)
-        val live = known ?: activeFrameworkControllers()
         _liveSessions.value = live.map { it.toCandidate() }
         val fw = live.firstOrNull { it.packageName == packageName }
         if (fw != null) {
@@ -380,13 +430,25 @@ class MediaRemoteRepository(private val appContext: Context) {
             } catch (e: Exception) {
                 // Proceed unobserved; next event-driven refresh still converges.
             }
+            // Publish before the Media3 connect so a switch never flashes "nothing playing".
+            publishSnapshot()
+        } else {
+            _activeSession.value = null
+            _customActions.value = emptyList()
         }
         media3 = tryConnectMedia3(packageName)
         _player.value = media3
-        if (fw != null) publishSnapshot()
     }
 
     private fun detach() {
+        releaseControllers()
+        attachedPackage = null
+        _liveSessions.value = emptyList()
+        _activeSession.value = null
+        _customActions.value = emptyList()
+    }
+
+    private fun releaseControllers() {
         framework?.let {
             try {
                 it.unregisterCallback(frameworkCallback)
@@ -404,14 +466,10 @@ class MediaRemoteRepository(private val appContext: Context) {
         }
         media3 = null
         _player.value = null
-        attachedPackage = null
-        _liveSessions.value = emptyList()
         lastPublished = null
         lastPublishAt = 0L
         cachedArtBytes = null
         cachedArtGen = -1
-        _activeSession.value = null
-        _customActions.value = emptyList()
         actionIconCache.clear()
     }
 
@@ -589,6 +647,15 @@ class MediaRemoteRepository(private val appContext: Context) {
             appLabel = appLabelOf(packageName),
             isPlaying = state?.state == PlaybackState.STATE_PLAYING,
             updateTimeMs = state?.lastPositionUpdateTime ?: 0L,
+            isIdle = when (state?.state) {
+                null,
+                PlaybackState.STATE_NONE,
+                PlaybackState.STATE_STOPPED,
+                PlaybackState.STATE_PAUSED,
+                PlaybackState.STATE_ERROR,
+                -> true
+                else -> false
+            },
         )
     }
 

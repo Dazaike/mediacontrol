@@ -1,6 +1,7 @@
 package com.mediacontrol.remote.data
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -154,12 +155,16 @@ class BluetoothAudioMonitor(private val appContext: Context) {
     private fun bindProxies() {
         val adapter = btManager?.adapter ?: return
         if (!hasBtConnect()) return
-        try {
-            adapter.getProfileProxy(appContext, proxyListener, BluetoothProfile.A2DP)
-        } catch (e: Exception) {
-            // Proxy binding is best-effort; broadcasts still trigger requeries.
+        // start() runs again on every resubscribe (and after a late permission grant);
+        // only bind what is not already bound.
+        if (a2dpProxy == null) {
+            try {
+                adapter.getProfileProxy(appContext, proxyListener, BluetoothProfile.A2DP)
+            } catch (e: Exception) {
+                // Proxy binding is best-effort; broadcasts still trigger requeries.
+            }
         }
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33 && leProxy == null) {
             try {
                 adapter.getProfileProxy(appContext, proxyListener, LE_AUDIO_PROFILE)
             } catch (e: Exception) {
@@ -200,6 +205,7 @@ class BluetoothAudioMonitor(private val appContext: Context) {
             .distinctBy { it.address }
     }
 
+    @SuppressLint("MissingPermission") // Guarded by hasBtConnect() in every caller.
     private fun BluetoothDevice.displayName(): String =
         try {
             name ?: "Unknown device"

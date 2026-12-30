@@ -4,11 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.mediacontrol.remote.data.CombinedMediaSource
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 /**
  * Volume control for the phone companion: controls the phone's music stream volume
@@ -25,16 +28,27 @@ class VolumeViewModel(private val mediaSource: CombinedMediaSource) : ViewModel(
     val maxVolume: StateFlow<Int> = mediaSource.maxVolume
     val available: Boolean = true
 
+    private var releaseJob: Job? = null
+
     fun setVolume(value: Int) {
-        localVolume.value = value
+        holdLocal(value)
         mediaSource.setVolume(value)
     }
 
     fun nudge(steps: Int) {
         val max = maxVolume.value.coerceAtLeast(1)
-        val next = (volume.value + steps).coerceIn(0, max)
-        localVolume.value = next
+        holdLocal((volume.value + steps).coerceIn(0, max))
         mediaSource.nudgeVolume(steps)
+    }
+
+    /** Shows [value] until the phone has had time to echo it, then follows the phone again. */
+    private fun holdLocal(value: Int) {
+        localVolume.value = value
+        releaseJob?.cancel()
+        releaseJob = viewModelScope.launch {
+            delay(1_500)
+            localVolume.value = null
+        }
     }
 }
 

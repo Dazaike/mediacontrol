@@ -31,6 +31,7 @@ class MainActivity : ComponentActivity() {
     private var ambientObserver: AmbientLifecycleObserver? = null
     private var stayMs = 0L
     private var screenOffAt = 0L
+    private var ambientSince = 0L
 
     private val expire = Runnable {
         if (ambient) moveTaskToBack(true)
@@ -39,6 +40,7 @@ class MainActivity : ComponentActivity() {
     private val ambientCallback = object : AmbientLifecycleObserver.AmbientLifecycleCallback {
         override fun onEnterAmbient(ambientDetails: AmbientLifecycleObserver.AmbientDetails) {
             ambient = true
+            ambientSince = SystemClock.elapsedRealtime()
             handler.removeCallbacks(expire)
             handler.postDelayed(expire, stayMs)
         }
@@ -48,13 +50,17 @@ class MainActivity : ComponentActivity() {
             handler.removeCallbacks(expire)
         }
 
-        override fun onUpdateAmbient() = Unit
+        // Handler delays stall while the CPU sleeps; this per-minute wake-up does not.
+        override fun onUpdateAmbient() {
+            if (SystemClock.elapsedRealtime() - ambientSince >= stayMs) expire.run()
+        }
     }
+
+    private val app get() = application as MediaRemoteApp
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val app = application as MediaRemoteApp
-        app.phoneRelay.sendCommand(RelayCommand.Subscribe)
+        app.activityCount++
         lifecycleScope.launch {
             StayOpenSettings(applicationContext).minutes.collect { applyStayOpen(it) }
         }
@@ -89,11 +95,16 @@ class MainActivity : ComponentActivity() {
         if (stayMs > 0 && offAt > 0 && SystemClock.elapsedRealtime() - offAt > stayMs) {
             moveTaskToBack(true)
         }
+        // On every return, not only on create: the phone app may have restarted since, and
+        // it then needs telling to relay again.
+        app.phoneRelay.sendCommand(RelayCommand.Subscribe)
+        if (app.mediaSource.activeSession.value != null) app.startBridge()
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(expire)
         super.onDestroy()
-        (application as MediaRemoteApp).phoneRelay.sendCommand(RelayCommand.Unsubscribe)
+        app.activityCount--
+        app.unsubscribeIfIdle()
     }
 }

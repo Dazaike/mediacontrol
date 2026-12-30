@@ -20,9 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -70,7 +68,8 @@ class NowPlayingViewModel(
 
     fun nudgeVolume(steps: Int) {
         val max = maxVolume.value.coerceAtLeast(1)
-        val next = (volume.value + steps).coerceIn(0, max)
+        // Read the sources directly: [volume] stops updating while nothing collects it.
+        val next = ((localVolume.value ?: mediaSource.volume.value) + steps).coerceIn(0, max)
         localVolume.value = next
         mediaSource.setVolume(next)
         _volumeVisible.value = true
@@ -130,38 +129,33 @@ class NowPlayingViewModel(
         mediaSource.refreshSessions()
         viewModelScope.launch {
             var prevConnected: Boolean? = null
+            var prevPlaying = false
+            var pausedAt = 0L
             combine(mediaSource.activeSession, mediaSource.btAudioState) { session, btState ->
                 Triple(session?.isPlaying == true, btState.connected, _banner.value)
             }.collect { (playing, connected, current) ->
+                val now = SystemClock.elapsedRealtime()
+                if (prevPlaying && !playing) pausedAt = now
+                prevPlaying = playing
                 val prev = prevConnected
                 prevConnected = connected
                 // Cold start already-disconnected is a baseline, not a transition.
                 if (prev == null) return@collect
-                _banner.value = nextBanner(prev, connected, playing, current)
+                // The phone pauses as the headset drops, often reporting the pause first.
+                val wasPlaying = playing || (pausedAt > 0 && now - pausedAt < BT_PAUSE_WINDOW_MS)
+                _banner.value = nextBanner(prev, connected, wasPlaying, current)
             }
         }
-        // Auto-start: nothing playing + toggle on -> ask the phone to resume its last
-        // player.
-        //
-        // `relaySession` starts null, so uiState reports NoSession for the second or
-        // two before the phone's first DataItem lands — and briefly again whenever the
-        // relay drops. Acting on that transient launched an app the moment the watch
-        // app opened, even while the phone was already playing. collectLatest plus a
-        // settle delay means the idle state has to still hold after the relay has had
-        // time to report; any session arriving first cancels the pending attempt.
-        viewModelScope.launch {
-            var lastAttemptAt = 0L
-            combine(uiState, autoStart) { state, on -> on && state is NowPlayingUiState.NoSession }
-                .distinctUntilChanged()
-                .collectLatest { shouldStart ->
-                    if (!shouldStart) return@collectLatest
-                    delay(AUTO_START_SETTLE_MS)
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastAttemptAt < AUTO_START_COOLDOWN_MS) return@collectLatest
-                    lastAttemptAt = now
-                    mediaSource.play()
-                }
-        }
+    }
+
+    private var lastAutoStartAt = 0L
+
+    /** Asks the phone to resume its last player, at most once per cooldown. */
+    fun autoStartNow() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastAutoStartAt != 0L && now - lastAutoStartAt < AUTO_START_COOLDOWN_MS) return
+        lastAutoStartAt = now
+        viewModelScope.launch { mediaSource.play() }
     }
 
     fun toggle() {
@@ -182,9 +176,7 @@ class NowPlayingViewModel(
 }
 
 private const val AUTO_START_COOLDOWN_MS = 30_000L
-
-/** How long "nothing playing" must hold before auto-start believes it. */
-private const val AUTO_START_SETTLE_MS = 6_000L
+private const val BT_PAUSE_WINDOW_MS = 3_000L
 
 class NowPlayingViewModelFactory(
     private val mediaSource: CombinedMediaSource,

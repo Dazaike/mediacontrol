@@ -25,6 +25,11 @@
             android:name="com.google.android.wearable"
             android:required="false" />
 
+        <!-- A remote for the phone companion; useless without it. -->
+        <meta-data
+            android:name="com.google.android.wearable.standalone"
+            android:value="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true">

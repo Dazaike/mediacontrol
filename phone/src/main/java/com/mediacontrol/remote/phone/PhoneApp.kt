@@ -1,18 +1,21 @@
 package com.mediacontrol.remote.phone
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.google.android.gms.wearable.Asset
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 import com.mediacontrol.remote.data.BluetoothAudioMonitor
 import com.mediacontrol.remote.data.SessionAction
-import com.mediacontrol.remote.data.ControlledSession
 import com.mediacontrol.remote.data.MediaRemoteRepository
 import com.mediacontrol.remote.data.RepoHost
 import com.mediacontrol.remote.relay.RelayCommand
@@ -22,7 +25,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import java.io.ByteArrayOutputStream
 
@@ -30,6 +37,9 @@ private const val TAG = "PhoneCompanion"
 
 /** Launcher icons are rendered at this size before crossing to the watch. */
 private const val ICON_PX = 64
+
+/** System broadcast for any stream volume change, including the phone's hardware keys. */
+private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
 
 /**
  * Headless relay: discovers/ranks/controls the phone's own local media sessions (via
@@ -50,6 +60,11 @@ class PhoneApp : Application(), RepoHost {
     @Volatile private var soundcoreStatus = SoundcoreStatus(null, "")
     @Volatile private var lastAppsKey: String? = null
     @Volatile private var relayJob: Job? = null
+    private val pushMutex = Mutex()
+
+    private val volumeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = pushState()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -57,23 +72,45 @@ class PhoneApp : Application(), RepoHost {
         repo.refreshSessions()
     }
 
-    /** Starts pushing local state to the watch; idempotent. Called when the watch subscribes. */
+    /** Starts pushing local state to the watch. Called whenever the watch (re)subscribes. */
     @Synchronized
     fun startRelay() {
-        if (relayJob != null) return
+        if (relayJob != null) {
+            // The watch came back: it may hold a stale position, and a permission may
+            // have been granted since the monitor started.
+            lastPushKey = null
+            btMonitor.start()
+            pushState()
+            return
+        }
         Log.i(TAG, "startRelay: watch subscribed")
         val job = Job(scope.coroutineContext[Job])
         relayJob = job
         pushAppCatalog()
         btMonitor.start()
+        ContextCompat.registerReceiver(
+            this,
+            volumeReceiver,
+            IntentFilter(VOLUME_CHANGED_ACTION),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         scope.launch(job) {
             repo.activeSession.collect { session ->
                 Log.d(TAG, "activeSession pkg=${session?.packageName} playing=${session?.isPlaying}")
-                pushState(session)
+                pushState()
             }
         }
         scope.launch(job) {
-            btMonitor.state.collect { pushState(repo.activeSession.value) }
+            btMonitor.state.collect { pushState() }
+        }
+        scope.launch(job) {
+            repo.queueRevision.collect { pushState() }
+        }
+        scope.launch(job) {
+            repo.liveSessions
+                .map { live -> live.map { it.packageName to it.isPlaying } }
+                .distinctUntilChanged()
+                .collect { pushState() }
         }
         scope.launch(job) {
             repo.customActions.collect { pushActions(it) }
@@ -87,6 +124,7 @@ class PhoneApp : Application(), RepoHost {
         Log.i(TAG, "stopRelay: watch unsubscribed")
         relayJob = null
         job.cancel()
+        unregisterReceiver(volumeReceiver)
         btMonitor.stop()
         lyrics.setActive(false)
         lastPushKey = null
@@ -128,7 +166,7 @@ class PhoneApp : Application(), RepoHost {
                     // auto-start toggle, which sends Play, not Select.
                     val attached = repo.openPackage(cmd.pkg)
                     Log.i(TAG, "openPackage ${cmd.pkg} attached=$attached")
-                    pushState(repo.activeSession.value)
+                    pushState()
                 }
                 is RelayCommand.VolumeUp -> {
                     try {
@@ -136,7 +174,7 @@ class PhoneApp : Application(), RepoHost {
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed VolumeUp: ${e.message}")
                     }
-                    pushState(repo.activeSession.value)
+                    pushState()
                 }
                 is RelayCommand.VolumeDown -> {
                     try {
@@ -144,7 +182,7 @@ class PhoneApp : Application(), RepoHost {
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed VolumeDown: ${e.message}")
                     }
-                    pushState(repo.activeSession.value)
+                    pushState()
                 }
                 is RelayCommand.SetVolume -> {
                     try {
@@ -153,7 +191,7 @@ class PhoneApp : Application(), RepoHost {
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed SetVolume: ${e.message}")
                     }
-                    pushState(repo.activeSession.value)
+                    pushState()
                 }
                 is RelayCommand.SkipToQueueItem -> {
                     repo.skipToQueueItem(cmd.queueId)
@@ -161,7 +199,7 @@ class PhoneApp : Application(), RepoHost {
                 is RelayCommand.Soundcore -> {
                     soundcoreStatus = soundcore.apply(cmd.mode)
                     Log.i(TAG, "soundcore ${cmd.mode} -> mode=${soundcoreStatus.mode} err=${soundcoreStatus.error}")
-                    pushState(repo.activeSession.value)
+                    pushState()
                 }
                 is RelayCommand.RequestApps -> {
                     // Explicit refresh must republish even when the set is unchanged.
@@ -207,7 +245,6 @@ class PhoneApp : Application(), RepoHost {
                     .take(100)
                 val key = apps.joinToString("|") { it.first }
                 if (key == lastAppsKey) return@launch
-                lastAppsKey = key
 
                 val request = PutDataMapRequest.create(RelayProtocol.PATH_MEDIA_APPS).apply {
                     dataMap.putStringArrayList(RelayProtocol.KEY_APP_PKGS, ArrayList(apps.map { it.first }))
@@ -225,6 +262,7 @@ class PhoneApp : Application(), RepoHost {
                 }.asPutDataRequest().setUrgent()
                 Wearable.getDataClient(this@PhoneApp).putDataItem(iconRequest).await()
                 Log.i(TAG, "pushed app icons")
+                lastAppsKey = key
             } catch (e: Exception) {
                 Log.e(TAG, "pushAppCatalog error: ${e.message}")
             }
@@ -255,72 +293,87 @@ class PhoneApp : Application(), RepoHost {
         null
     }
 
-    fun pushState(session: ControlledSession?) {
+    fun pushState() {
         scope.launch(Dispatchers.IO) {
-            try {
-                val currentVol = try { audio.getStreamVolume(AudioManager.STREAM_MUSIC) } catch (e: Exception) { 0 }
-                val maxVol = try { audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) } catch (e: Exception) { 15 }
-                val queueList = repo.queue
-                val queueTitles = ArrayList(queueList.map { it.title }.take(50))
-                val queueArtists = ArrayList(queueList.map { it.artist ?: "" }.take(50))
-                val queueIds = queueList.map { it.queueId }.take(50).toLongArray()
-                val qTitle = repo.queueTitle ?: "Queue"
+            // Serialised, and reading the newest state inside the lock, so a slow older
+            // push can never land after a newer one.
+            pushMutex.withLock { publishState() }
+        }
+    }
 
-                val liveList = repo.liveSessions.value.take(30)
-                val livePkgs = ArrayList(liveList.map { it.packageName })
-                val liveLabels = ArrayList(liveList.map { it.appLabel })
-                val livePlaying = ArrayList(liveList.map { if (it.isPlaying) 1 else 0 })
+    private suspend fun publishState() {
+        try {
+            val session = repo.activeSession.value
+            val currentVol = try { audio.getStreamVolume(AudioManager.STREAM_MUSIC) } catch (e: Exception) { 0 }
+            val maxVol = try { audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC) } catch (e: Exception) { 15 }
+            val queueList = repo.queue.take(50)
+            val queueTitles = ArrayList(queueList.map { it.title })
+            val queueArtists = ArrayList(queueList.map { it.artist ?: "" })
+            val queueIds = queueList.map { it.queueId }.toLongArray()
+            val qTitle = repo.queueTitle ?: "Queue"
 
-                val btState = btMonitor.state.value
-                val artBytes = session?.artworkBytes
-                val key = buildString {
-                    append(session?.packageName).append('|')
-                    append(session?.title).append('|')
-                    append(session?.artist).append('|')
-                    append(session?.isPlaying).append('|')
-                    append(session?.durationMs).append('|')
-                    append(session?.positionMs).append('|')
-                    append(currentVol).append('/').append(maxVol).append('|')
-                    append(qTitle).append('|').append(queueIds.contentHashCode()).append('|')
-                    append(livePkgs).append('|')
-                    append(btState.deviceName).append('|').append(btState.connected).append('|')
-                    append(artBytes?.size ?: 0).append('|')
-                    append(soundcoreStatus.mode?.name ?: "").append('|')
-                    append(soundcoreStatus.error)
-                }
-                if (key == lastPushKey) return@launch
-                lastPushKey = key
+            val liveList = repo.liveSessions.value.take(30)
+            val livePkgs = ArrayList(liveList.map { it.packageName })
+            val liveLabels = ArrayList(liveList.map { it.appLabel })
+            val livePlaying = ArrayList(liveList.map { if (it.isPlaying) 1 else 0 })
 
-                val putRequest = PutDataMapRequest.create(RelayProtocol.PATH_MEDIA_STATE).apply {
-                    dataMap.putBoolean(RelayProtocol.KEY_HAS_SESSION, session != null)
-                    dataMap.putString(RelayProtocol.KEY_PKG, session?.packageName ?: "")
-                    dataMap.putString(RelayProtocol.KEY_TITLE, session?.title ?: session?.appLabel ?: "")
-                    dataMap.putString(RelayProtocol.KEY_ARTIST, session?.artist ?: "")
-                    dataMap.putBoolean(RelayProtocol.KEY_PLAYING, session?.isPlaying ?: false)
-                    dataMap.putLong(RelayProtocol.KEY_POS, session?.positionMs ?: 0L)
-                    dataMap.putLong(RelayProtocol.KEY_DUR, session?.durationMs ?: 0L)
-                    dataMap.putInt(RelayProtocol.KEY_VOLUME, currentVol)
-                    dataMap.putInt(RelayProtocol.KEY_MAX_VOLUME, maxVol)
-                    dataMap.putStringArrayList(RelayProtocol.KEY_QUEUE, queueTitles)
-                    dataMap.putStringArrayList(RelayProtocol.KEY_QUEUE_ARTISTS, queueArtists)
-                    dataMap.putLongArray(RelayProtocol.KEY_QUEUE_IDS, queueIds)
-                    dataMap.putString(RelayProtocol.KEY_QUEUE_TITLE, qTitle)
-                    dataMap.putString(RelayProtocol.KEY_BT_DEVICE, btState.deviceName ?: "")
-                    dataMap.putBoolean(RelayProtocol.KEY_BT_CONNECTED, btState.connected)
-                    dataMap.putStringArrayList(RelayProtocol.KEY_LIVE_PKGS, livePkgs)
-                    dataMap.putStringArrayList(RelayProtocol.KEY_LIVE_LABELS, liveLabels)
-                    dataMap.putIntegerArrayList(RelayProtocol.KEY_LIVE_PLAYING, livePlaying)
-                    dataMap.putString(RelayProtocol.KEY_SOUNDCORE_MODE, soundcoreStatus.mode?.name ?: "")
-                    dataMap.putString(RelayProtocol.KEY_SOUNDCORE_ERROR, soundcoreStatus.error)
-                    artAssetFor(artBytes)?.let { asset ->
-                        dataMap.putAsset(RelayProtocol.KEY_ART_ASSET, asset)
-                    }
-                }.asPutDataRequest().setUrgent()
-
-                Wearable.getDataClient(this@PhoneApp).putDataItem(putRequest).await()
-            } catch (e: Exception) {
-                Log.e(TAG, "pushState error: ${e.message}", e)
+            val btState = btMonitor.state.value
+            val artBytes = session?.artworkBytes
+            val key = buildString {
+                append(session?.packageName).append('|')
+                append(session?.title).append('|')
+                append(session?.artist).append('|')
+                append(session?.isPlaying).append('|')
+                append(session?.durationMs).append('|')
+                append(session?.positionMs).append('|')
+                append(currentVol).append('/').append(maxVol).append('|')
+                append(qTitle).append('|').append(queueIds.contentHashCode()).append('|')
+                append(queueTitles.hashCode()).append('|').append(queueArtists.hashCode()).append('|')
+                append(livePkgs).append('|').append(livePlaying).append('|')
+                append(btState.deviceName).append('|').append(btState.connected).append('|')
+                append(artBytes?.contentHashCode() ?: 0).append('|')
+                append(soundcoreStatus.mode?.name ?: "").append('|')
+                append(soundcoreStatus.error)
             }
+            if (key == lastPushKey) return
+
+            // The snapshot's position dates from when it was published (position-only
+            // ticks are dropped), so send where playback actually is right now.
+            val positionMs = session?.let { s ->
+                val live = repo.livePositionMs() ?: s.positionMs
+                if (s.durationMs > 0) live.coerceIn(0L, s.durationMs) else live
+            } ?: 0L
+
+            val putRequest = PutDataMapRequest.create(RelayProtocol.PATH_MEDIA_STATE).apply {
+                dataMap.putBoolean(RelayProtocol.KEY_HAS_SESSION, session != null)
+                dataMap.putString(RelayProtocol.KEY_PKG, session?.packageName ?: "")
+                dataMap.putString(RelayProtocol.KEY_TITLE, session?.title ?: session?.appLabel ?: "")
+                dataMap.putString(RelayProtocol.KEY_ARTIST, session?.artist ?: "")
+                dataMap.putBoolean(RelayProtocol.KEY_PLAYING, session?.isPlaying ?: false)
+                dataMap.putLong(RelayProtocol.KEY_POS, positionMs)
+                dataMap.putLong(RelayProtocol.KEY_DUR, session?.durationMs ?: 0L)
+                dataMap.putInt(RelayProtocol.KEY_VOLUME, currentVol)
+                dataMap.putInt(RelayProtocol.KEY_MAX_VOLUME, maxVol)
+                dataMap.putStringArrayList(RelayProtocol.KEY_QUEUE, queueTitles)
+                dataMap.putStringArrayList(RelayProtocol.KEY_QUEUE_ARTISTS, queueArtists)
+                dataMap.putLongArray(RelayProtocol.KEY_QUEUE_IDS, queueIds)
+                dataMap.putString(RelayProtocol.KEY_QUEUE_TITLE, qTitle)
+                dataMap.putString(RelayProtocol.KEY_BT_DEVICE, btState.deviceName ?: "")
+                dataMap.putBoolean(RelayProtocol.KEY_BT_CONNECTED, btState.connected)
+                dataMap.putStringArrayList(RelayProtocol.KEY_LIVE_PKGS, livePkgs)
+                dataMap.putStringArrayList(RelayProtocol.KEY_LIVE_LABELS, liveLabels)
+                dataMap.putIntegerArrayList(RelayProtocol.KEY_LIVE_PLAYING, livePlaying)
+                dataMap.putString(RelayProtocol.KEY_SOUNDCORE_MODE, soundcoreStatus.mode?.name ?: "")
+                dataMap.putString(RelayProtocol.KEY_SOUNDCORE_ERROR, soundcoreStatus.error)
+                artAssetFor(artBytes)?.let { asset ->
+                    dataMap.putAsset(RelayProtocol.KEY_ART_ASSET, asset)
+                }
+            }.asPutDataRequest().setUrgent()
+
+            Wearable.getDataClient(this).putDataItem(putRequest).await()
+            lastPushKey = key
+        } catch (e: Exception) {
+            Log.e(TAG, "pushState error: ${e.message}", e)
         }
     }
 

@@ -41,6 +41,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +65,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.wear.compose.foundation.hierarchicalFocusGroup
 import androidx.wear.compose.foundation.pager.HorizontalPager
 import androidx.wear.compose.foundation.pager.rememberPagerState
@@ -81,7 +85,7 @@ import androidx.wear.compose.material3.SwitchButton
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
 import com.mediacontrol.remote.soundcore.SoundcoreMode
-import com.mediacontrol.remote.data.interpolatePlaybackPosition
+import com.mediacontrol.remote.data.PositionAnchor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
@@ -150,7 +154,7 @@ fun NowPlayingScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .hierarchicalFocusGroup(active = page <= 1 && !panelOpen)
+                    .hierarchicalFocusGroup(active = page == pagerState.currentPage && !panelOpen)
                     .then(
                         // Page 0 is a scrolling list: leave the bezel to it instead of volume.
                         if (page != 0 && !panelOpen) {
@@ -244,6 +248,7 @@ private fun NowPlayingPage(
             artist = state.session.artist,
             isPlaying = state.session.isPlaying,
             positionMs = state.session.positionMs,
+            positionAtMs = state.session.positionAtMs,
             durationMs = state.session.durationMs,
             vm = vm,
             onToggle = onToggle,
@@ -316,6 +321,7 @@ private fun ReadyContent(
     artist: String?,
     isPlaying: Boolean,
     positionMs: Long,
+    positionAtMs: Long,
     durationMs: Long,
     vm: NowPlayingViewModel,
     onToggle: () -> Unit,
@@ -397,7 +403,9 @@ private fun ReadyContent(
 
             TrackProgress(
                 isPlaying = playing,
+                sessionPlaying = isPlaying,
                 positionMs = positionMs,
+                positionAtMs = positionAtMs,
                 durationMs = durationMs,
                 onSeek = onSeek,
             )
@@ -623,16 +631,25 @@ private fun StatusOrBanner(vm: NowPlayingViewModel) {
 @Composable
 private fun TrackProgress(
     isPlaying: Boolean,
+    sessionPlaying: Boolean,
     positionMs: Long,
+    positionAtMs: Long,
     durationMs: Long,
     onSeek: (Long) -> Unit,
 ) {
     var now by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
-    val snapshotAt = remember(positionMs, isPlaying) { android.os.SystemClock.elapsedRealtime() }
+    // Anchored to when the position was true, not to when this was first composed: the page
+    // is rebuilt on every swipe back, long after the phone reported it. A seek or a local
+    // play/pause re-anchors until the phone's next report replaces it.
+    var anchor by remember(positionMs, positionAtMs, sessionPlaying) {
+        mutableStateOf(PositionAnchor(positionMs, positionAtMs, sessionPlaying))
+    }
     var dragFraction by remember { mutableStateOf<Float?>(null) }
-    var committedSeek by remember { mutableStateOf<Long?>(null) }
     var barWidthPx by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(isPlaying, positionMs) {
+    LaunchedEffect(isPlaying) {
+        anchor = anchor.withPlaying(isPlaying, android.os.SystemClock.elapsedRealtime(), durationMs)
+    }
+    LaunchedEffect(isPlaying, positionAtMs) {
         now = android.os.SystemClock.elapsedRealtime()
         if (!isPlaying) return@LaunchedEffect
         while (true) {
@@ -640,35 +657,26 @@ private fun TrackProgress(
             now = android.os.SystemClock.elapsedRealtime()
         }
     }
-    LaunchedEffect(positionMs) {
-        val seek = committedSeek
-        if (seek != null && abs(positionMs - seek) < 3_000L) committedSeek = null
-    }
     // Position state is read inside these lambdas, never during composition: the
     // per-second tick then invalidates draw only, instead of re-laying out the screen.
     val positionOf: () -> Long = {
-        val interpolated = interpolatePlaybackPosition(
-            positionMs,
-            isPlaying,
-            now - snapshotAt,
-            durationMs,
-        )
-        when {
-            dragFraction != null && durationMs > 0 -> ((dragFraction ?: 0f) * durationMs).toLong()
-            committedSeek != null -> committedSeek ?: interpolated
-            else -> interpolated
-        }
+        val drag = dragFraction
+        if (drag != null && durationMs > 0) (drag * durationMs).toLong()
+        else anchor.positionAt(now, durationMs)
     }
     val progressFraction: () -> Float = {
         if (durationMs > 0) positionOf().coerceIn(0L, durationMs) / durationMs.toFloat() else 0f
     }
     fun fractionAt(x: Float): Float =
         if (barWidthPx <= 0f) 0f else (x / barWidthPx).coerceIn(0f, 1f)
-    fun seekFraction(fraction: Float) {
-        if (durationMs <= 0L) return
-        val pos = (fraction * durationMs).toLong().coerceIn(0L, durationMs)
-        committedSeek = pos
-        onSeek(pos)
+    // The gesture block outlives recompositions, so it must reach the current anchor.
+    val seekFraction by rememberUpdatedState { fraction: Float ->
+        if (durationMs > 0L) {
+            val pos = (fraction * durationMs).toLong().coerceIn(0L, durationMs)
+            now = android.os.SystemClock.elapsedRealtime()
+            anchor = PositionAnchor(pos, now, anchor.playing)
+            onSeek(pos)
+        }
     }
     // Plain white on a dim white track: the bar stays legible over any artwork and
     // never competes with the accent-coloured controls below it.
@@ -749,6 +757,17 @@ private fun ElapsedText(positionOf: () -> Long) {
 @Composable
 private fun NoSessionContent(vm: NowPlayingViewModel, onOpenPlayers: () -> Unit) {
     val autoStart by vm.autoStart.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    // Auto-start only while this "nothing playing" screen is actually visible, so ending
+    // playback on the phone while the watch app sits in the background does not restart it.
+    // The settle delay covers the moment before the phone's first state arrives.
+    LaunchedEffect(autoStart, lifecycleOwner) {
+        if (!autoStart) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            delay(AUTO_START_SETTLE_MS)
+            vm.autoStartNow()
+        }
+    }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
@@ -796,3 +815,6 @@ private val MenuButtonSize = 44.dp
 private const val MarqueeIterations = 3
 
 private const val ArtworkMaxPx = 480
+
+// How long "nothing playing" must hold before auto-start believes it.
+private const val AUTO_START_SETTLE_MS = 6_000L
